@@ -1,15 +1,20 @@
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import status, permissions
-from drf_yasg.utils import swagger_auto_schema
-from drf_yasg import openapi
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework.views import APIView # type: ignore
+from rest_framework.response import Response # type: ignore
+from rest_framework import status, permissions # type: ignore
+
+from drf_yasg.utils import swagger_auto_schema # type: ignore
+from drf_yasg import openapi # type: ignore
+
+from rest_framework_simplejwt.tokens import RefreshToken # type: ignore
+from rest_framework_simplejwt.exceptions import TokenError # type: ignore
+
 from django.contrib.auth import get_user_model
-from .serializers import UserSerializer, SendOTPSerializer, VerifyOTPSerializer
-from .models import PhoneOTP
-from typing import Dict, Any
-# Add this import to your existing imports in views.py
-from rest_framework_simplejwt.exceptions import TokenError
+
+from .serializers import (
+    UserSerializer,
+    SendOTPSerializer,
+    VerifyOTPSerializer
+)
 
 User = get_user_model()
 
@@ -18,6 +23,7 @@ class SendOTPView(APIView):
     """
     Send OTP to phone number for verification
     """
+    permission_classes = [permissions.AllowAny]
     
     @swagger_auto_schema(
         request_body=SendOTPSerializer,
@@ -35,6 +41,8 @@ class SendOTPView(APIView):
         },
         operation_description="Send OTP code to the provided phone number"
     )
+    
+    
     def post(self, request):
         serializer = SendOTPSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -46,7 +54,7 @@ class VerifyOTPView(APIView):
     """
     Verify OTP and login/register user
     """
-    
+    permission_classes = [permissions.AllowAny]
     @swagger_auto_schema(
         request_body=VerifyOTPSerializer,
         responses={
@@ -54,19 +62,23 @@ class VerifyOTPView(APIView):
                 description="OTP verified successfully",
                 examples={
                     "application/json": {
-                        "refresh": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
-                        "access": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
-                        "is_new": True,
-                        "user": {
-                            "id": 1,
-                            "username": "09123456789",
-                            "first_name": "John",
-                            "last_name": "Doe",
-                            "email": "john@example.com",
-                            "phone": "09123456789",
-                            "membership": "B"
-                        }
+                    "is_new": False,
+                    "next_step": "dashboard",
+                    "refresh": "JWT_REFRESH_TOKEN",
+                    "access": "JWT_ACCESS_TOKEN",
+                    "user": {
+                        "id": 1,
+                        "phone": "09123456789",
+                        "first_name": "John",
+                        "last_name": "Doe"
                     }
+                },
+                "application/json":{
+                    "is_new": True,
+                    "next_step": "complete_registration",
+                    "registration_session_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "detail": "Phone verified successfully. Please complete your registration."
+                }
                 }
             ),
             400: "Invalid OTP or validation errors"
@@ -76,25 +88,37 @@ class VerifyOTPView(APIView):
     def post(self, request):
         serializer = VerifyOTPSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        result: Dict[str, Any] = serializer.save() # type: ignore
+        result = serializer.save() 
         
-        user = result['user']
-        is_new: bool = result['is_new']
-        
-        # Generate JWT tokens
-        refresh = RefreshToken.for_user(user)
-        
-        # Serialize user data
-        user_serializer = UserSerializer(user)
-        
+        # case 1: existing user:
+        if not result['is_new']:
+            user = result['user']
+            
+            # Generate JWT token
+            refresh = RefreshToken.for_user(user)
+            
+            # Serialize user information
+            user_serializer = UserSerializer(user)
+            
+            return Response({
+                "is_new" : False,
+                "next_step" : "dashboard",
+                "refresh" : str(refresh),
+                "access"  : str(refresh.access_token) ,
+                "user" : user_serializer.data              
+            }, status=status.HTTP_200_OK)
+            
+        # Case 2 : New User
         return Response({
-            "refresh": str(refresh),
-            "access": str(refresh.access_token),
-            "is_new": is_new,
-            "user": user_serializer.data
+            "is_new" : True,
+            "next_step": "complete_registration",
+            "registration_session_id" : result ['registration_session_id'],
+            "detail": (
+                "Phone verified successfully. "
+                "Please complete your registration."
+            )
         }, status=status.HTTP_200_OK)
-
-
+            
 class MeView(APIView):
     """
     Get and update current user profile
@@ -130,47 +154,58 @@ class MeView(APIView):
 
 class LogoutView(APIView):
     """
-    Logout user by blacklisting refresh token
+    Logout user by blacklisting refresh token.
     """
+
     permission_classes = [permissions.IsAuthenticated]
-    
+
     @swagger_auto_schema(
         request_body=openapi.Schema(
             type=openapi.TYPE_OBJECT,
             properties={
-                'refresh': openapi.Schema(type=openapi.TYPE_STRING, description='Refresh token to blacklist')
+                'refresh': openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description='User refresh token'
+                )
             },
             required=['refresh']
         ),
         responses={
             200: "Successfully logged out",
-            400: "Invalid token"
+            400: "Invalid or expired token",
+            401: "Authentication credentials were not provided"
         },
         operation_description="Logout user by blacklisting refresh token"
     )
     def post(self, request):
-        try:
-            refresh_token = request.data.get("refresh")
-            if not refresh_token:
-                return Response(
-                    {"error": "Refresh token is required"}, 
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-            
-            token = RefreshToken(refresh_token)
-            token.blacklist()
-            
+
+        refresh_token = request.data.get('refresh')
+
+        if not refresh_token:
             return Response(
-                {"detail": "Successfully logged out"}, 
-                status=status.HTTP_200_OK
-            )
-        except TokenError as e:
-            return Response(
-                {"error": "Invalid or expired token"}, 
+                {"error": "Refresh token is required"},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        except Exception:
+
+        try:
+            token = RefreshToken(refresh_token)
+
+            # Ensure the refresh token belongs to the authenticated user
+            if str(token['user_id']) != str(request.user.id):
+                return Response(
+                    {"error": "You cannot logout another user's session"},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            token.blacklist()
+
             return Response(
-                {"error": "Logout failed"}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {"detail": "Successfully logged out"},
+                status=status.HTTP_200_OK
+            )
+
+        except TokenError:
+            return Response(
+                {"error": "Invalid or expired token"},
+                status=status.HTTP_400_BAD_REQUEST
             )

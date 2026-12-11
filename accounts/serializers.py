@@ -1,199 +1,223 @@
-import random
 import re
-from django.utils import timezone
-from datetime import timedelta
-from rest_framework import serializers
-from django.contrib.auth import get_user_model
-from .models import PhoneOTP
-from typing import Dict, Any
 import secrets
+from typing import Dict, Any
+
+from django.contrib.auth.hashers import make_password, check_password
+from django.db import transaction
 from django.core.cache import cache
+from django.utils import timezone
 
+from rest_framework import serializers
 
-# Get the User model
-User = get_user_model()
+from .models import PhoneOTP, User
 
 class UserSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = User
-        fields = ['id', 'username', 'first_name', 'last_name', 'email',
+        fields = ['id', 'first_name', 'last_name', 'email',
                   'phone', 'phone_verified', 'birth_date', 'membership']
-        read_only_fields = ['id', 'phone', 'phone_verified']
+        read_only_fields = ['id', 'phone', 'phone_verified','membership']
 
 
 class SendOTPSerializer(serializers.Serializer):
+
     phone = serializers.CharField(
-        max_length=11,
-        min_length=11,
-        help_text="Phone number in format 09123456789",
-        style={'placeholder': '09123456789'}
+        max_length=16,
+        min_length=10,
+        help_text="Iranian mobile number"
     )
-    
+
     def validate_phone(self, value):
-        """Validate phone number format"""
-        # Normalize phone number
-        phone = re.sub(r'\D', '', value)  # Remove non-digits
-        if phone.startswith('98'):
-            phone = '0' + phone[2:]
-        elif phone.startswith('+98'):
+
+        phone = re.sub(r'[\s()-]', '', value)
+
+        if phone.startswith('+98'):
             phone = '0' + phone[3:]
-        
-        pattern = r"^09\d{9}$"
-        if not re.match(pattern, phone):
+
+        elif phone.startswith('0098'):
+            phone = '0' + phone[4:]
+
+        elif phone.startswith('98'):
+            phone = '0' + phone[2:]
+
+        if not re.fullmatch(r'09\d{9}', phone):
             raise serializers.ValidationError(
                 "Phone number must be in format 09XXXXXXXXX"
             )
+
         return phone
-    
-    def create_otp(self, phone):
-       # Rate limiting
+
+    def create(self, validated_data):
+
+        phone = validated_data['phone']
+
+        # Rate limiting: maximum 3 requests per hour
         cache_key = f"otp_requests_{phone}"
         requests = cache.get(cache_key, 0)
-        if requests >= 3:  # Max 3 requests per hour
+
+        if requests >= 3:
             raise serializers.ValidationError(
                 "Too many OTP requests. Please try again later."
             )
-        
-        cache.set(cache_key, requests + 1, 3600)  # 1 hour
-        
-        # Delete existing OTPs
-        PhoneOTP.objects.filter(phone=phone, is_used=False).delete()
-        
-        # Use cryptographically secure random
-        code = ''.join([str(secrets.randbelow(10)) for _ in range(6)])
-        otp = PhoneOTP.objects.create(phone=phone, code=code)
-        
-        print(f"sent code: {code} for {phone}")
-        
-        return otp
-    
-    def create(self, validated_data):
-        phone = validated_data['phone']
-        otp_instance = self.create_otp(phone)
-        return {'detail': 'OTP sent successfully', 'session_id': str(otp_instance.session_id)}
+
+        cache.set(cache_key, requests + 1, timeout=3600)
+
+        # Invalidate previous unused OTPs
+        PhoneOTP.objects.filter(
+            phone=phone,
+            is_used=False
+        ).delete()
+
+        # Generate six-digit OTP
+        code = ''.join(
+            str(secrets.randbelow(10))
+            for _ in range(6)
+        )
+
+        # Store hashed OTP
+        otp = PhoneOTP.objects.create(
+            phone=phone,
+            code=make_password(code)
+        )
+
+        # Development-only manual testing
+        print(f"OTP for {phone}: {code}")
+
+        return {
+            'detail': 'OTP sent successfully',
+            'session_id': str(otp.session_id)
+        }
+
+
 
 
 class VerifyOTPSerializer(serializers.Serializer):
-    phone = serializers.CharField(
-        max_length=11,
-        help_text="Phone number used to send OTP"
+
+    phone = serializers.CharField(max_length=11)
+
+    code = serializers.RegexField(
+        regex=r'^\d{6}$',
+        error_messages={
+            'invalid': 'OTP must contain exactly 6 digits.'
+        }
     )
-    code = serializers.CharField(
-        max_length=6,
-        min_length=6,
-        help_text="6-digit OTP code received via SMS"
-    )
-    username = serializers.CharField(
-        max_length=150,
-        required=False,
-        help_text="Desired username for new account (optional - will use phone if not provided)"
-    )
-    password = serializers.CharField(
-        write_only=True,
-        min_length=8,
-        required=False,
-        help_text="Password for new account (required for new users)"
-    )
-    email = serializers.EmailField(
-        required=False,
-        help_text="Email address (optional)"
-    )
-    first_name = serializers.CharField(
-        max_length=255,
-        required=False,
-        help_text="First name (optional)"
-    )
-    last_name = serializers.CharField(
-        max_length=255,
-        required=False,
-        help_text="Last name (optional)"
-    )
-    
+
+    session_id = serializers.UUIDField()
+
     def validate_phone(self, value):
-        """Validate phone number format"""
-        pattern = r"^09\d{9}$"
-        if not re.match(pattern, value):
+        if not re.fullmatch(r'09\d{9}', value):
             raise serializers.ValidationError(
                 "Phone number must be in format 09XXXXXXXXX"
             )
         return value
-    
-    def validate(self, attrs):
-        phone = attrs.get('phone')
-        code = attrs.get('code')
-        username = attrs.get('username')
-        password = attrs.get('password')
-        
-        # Check if OTP exists and is valid
-        try:
-            otp = PhoneOTP.objects.get(phone=phone, code=code, is_used=False)
-        except PhoneOTP.DoesNotExist:
-            raise serializers.ValidationError("Invalid OTP code or phone number")
-        
-        # Check if OTP is expired
-        if not otp.is_valid():
-            otp.delete()  # Clean up expired OTP
-            raise serializers.ValidationError("OTP code has expired or already used")
-        
-        # Check if user already exists
-        existing_user = User.objects.filter(phone=phone).first()
-        
-        if existing_user:
-            # User exists - login scenario
-            attrs['existing_user'] = existing_user
-            attrs['is_new_user'] = False
-        else:
-            # New user - registration scenario
-            attrs['is_new_user'] = True
-            
-            # Password is required for new users
-            if not password:
-                raise serializers.ValidationError("Password is required for new account registration")
-            
-            # Check if username already exists (if provided)
-            if username and User.objects.filter(username=username).exists():
-                raise serializers.ValidationError("Username already exists")
-        
-        # Store OTP instance for use in create method
-        attrs['otp_instance'] = otp
-        return attrs
-    
-    def create(self, validated_data) -> Dict[str, Any]:
-        # Remove OTP instance from validated_data
-        otp_instance = validated_data.pop('otp_instance')
-        existing_user = validated_data.pop('existing_user', None)
-        is_new_user = validated_data.pop('is_new_user')
-        
-        if existing_user:
-            # Mark OTP as used
-            otp_instance.is_used = True
-            otp_instance.save()
-            
-            # Mark phone as verified for existing user
-            if not existing_user.phone_verified:
-                existing_user.phone_verified = True
-                existing_user.save()
-            
-            return {'user': existing_user, 'is_new': False}
-        else:
-            # Create new user
-            phone = validated_data.pop('phone')
-            code = validated_data.pop('code')  # Remove code from user data
-            
-            # Use the custom UserManager's create_user method
-            user = User.objects.create_user(  # type: ignore
-                phone=phone,
-                username=validated_data.get('username', phone),
-                password=validated_data.get('password'),
-                email=validated_data.get('email', ''),
-                first_name=validated_data.get('first_name', ''),
-                last_name=validated_data.get('last_name', ''),
-                phone_verified=True  # Set phone as verified for new users
+
+    def create(self, validated_data):
+
+        phone = validated_data['phone']
+        code = validated_data['code']
+        session_id = validated_data['session_id']
+
+        error = None
+        result = None
+
+        with transaction.atomic():
+
+            # Lock the OTP record while verifying it
+            otp = (
+                PhoneOTP.objects
+                .select_for_update()
+                .filter(
+                    phone=phone,
+                    session_id=session_id
+                )
+                .first()
             )
-            
-            # Mark OTP as used
-            otp_instance.is_used = True
-            otp_instance.save()
-            
-            return {'user': user, 'is_new': True}
+
+            if otp is None:
+                error = "Invalid OTP session."
+
+            elif not otp.is_valid():
+                error = "OTP has expired or is no longer valid."
+
+            elif not check_password(code, otp.code):
+
+                otp.attempts += 1
+
+                if otp.attempts >= PhoneOTP.MAX_ATTEMPTS:
+                    otp.is_used = True
+
+                otp.save(update_fields=['attempts', 'is_used'])
+
+                error = "Incorrect OTP code."
+
+            else:
+                existing_user = User.objects.filter(
+                    phone=phone
+                ).first()
+
+                if existing_user and not existing_user.is_active:
+                    error = "This account is inactive."
+
+                    otp.is_used = True
+                    otp.save(update_fields=['is_used'])
+
+                else:
+                    now = timezone.now()
+
+                    # OTP can never be reused
+                    otp.is_used = True
+                    otp.verified_at = now
+
+                    if existing_user:
+
+                        existing_user.phone_verified = True
+                        existing_user.phone_verified_at = now
+
+                        existing_user.save(
+                            update_fields=[
+                                'phone_verified',
+                                'phone_verified_at'
+                            ]
+                        )
+
+                        otp.save(
+                            update_fields=[
+                                'is_used',
+                                'verified_at'
+                            ]
+                        )
+
+                        result = {
+                            'user': existing_user,
+                            'is_new': False
+                        }
+
+                    else:
+                        # Give the new user 15 minutes to
+                        # complete their registration.
+                        otp.expires_at = (
+                            now + timezone.timedelta(minutes=15)
+                        )
+
+                        otp.save(
+                            update_fields=[
+                                'is_used',
+                                'verified_at',
+                                'expires_at'
+                            ]
+                        )
+
+                        result = {
+                            'user': None,
+                            'is_new': True,
+                            'registration_session_id': str(
+                                otp.session_id
+                            )
+                        }
+
+        # Raise outside atomic so failed attempts are saved.
+        if error:
+            raise serializers.ValidationError(error)
+
+        return result
