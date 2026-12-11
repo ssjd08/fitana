@@ -7,7 +7,7 @@ from django.db import transaction
 from django.core.cache import cache
 from django.utils import timezone
 
-from rest_framework import serializers
+from rest_framework import serializers # type: ignore
 
 from .models import PhoneOTP, User
 

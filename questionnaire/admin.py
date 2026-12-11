@@ -1,96 +1,155 @@
+
 from django.contrib import admin
 from django.utils.html import format_html
-from django.contrib.auth import get_user_model
-from .models import Goal, Question, Choice, Answer
+from .models import Goal, Question, Choice, Answer, UserGoal
 
-User = get_user_model()
 
-# Inline for choices
+# ==========================================
+# CHOICE INLINE
+# ==========================================
+
 class ChoiceInline(admin.TabularInline):
     model = Choice
-    extra = 2  # Number of empty rows to show
+    extra = 2
 
-    # Only show for choice/multi_choice questions
     def get_queryset(self, request):
         qs = super().get_queryset(request)
-        return qs.filter(question__question_type__in=[Question.CHOICE, Question.MULTI_CHOICE])
+        return qs.filter(
+            question__question_type__in=[
+                Question.QuestionType.CHOICE,
+                Question.QuestionType.MULTI_CHOICE
+            ]
+        )
 
+
+# ==========================================
+# QUESTION ADMIN
+# ==========================================
 
 @admin.register(Question)
 class QuestionAdmin(admin.ModelAdmin):
-    list_display = ('question', 'goal', 'question_type', 'is_single_choice', 'is_multi_choice')
-    list_filter = ('goal', 'question_type')
+
+    list_display = (
+        'question',
+        'goal',
+        'question_type',
+        'is_single_choice',
+        'is_multi_choice'
+    )
+
+    list_filter = ('goal', 'question_type', 'category')
     search_fields = ('question',)
+
     inlines = [ChoiceInline]
 
-    def is_single_choice(self, obj):
-        return obj.is_single_choice
-    is_single_choice.boolean = True # type: ignore
-    is_single_choice.short_description = "Single Choice" # type: ignore
 
-    def is_multi_choice(self, obj):
-        return obj.is_multi_choice
-    is_multi_choice.boolean = True # type: ignore
-    is_multi_choice.short_description = "Multiple Choice" # type: ignore
-
+# ==========================================
+# GOAL ADMIN
+# ==========================================
 
 @admin.register(Goal)
 class GoalAdmin(admin.ModelAdmin):
-    list_display = ('name', 'description')
+
+    list_display = ('name', 'category', 'is_active', 'created_at')
+    list_filter = ('category', 'is_active')
     search_fields = ('name',)
 
 
+# ==========================================
+# CHOICE ADMIN
+# ==========================================
+
 @admin.register(Choice)
 class ChoiceAdmin(admin.ModelAdmin):
-    list_display = ('choice', 'question')
+
+    list_display = ('choice', 'question', 'value', 'order')
+    list_filter = ('question__goal',)
     search_fields = ('choice', 'question__question')
 
 
-# Inline for answers (read-only)
+# ==========================================
+# ANSWER INLINE
+# ==========================================
+
 class AnswerInline(admin.TabularInline):
+
     model = Answer
-    fields = ('question', 'text_answer', 'numeric_answer', 'choice_answer', 'get_multi_choices')
+
+    fields = (
+        'question',
+        'text_answer',
+        'numeric_answer',
+        'choice_answer',
+        'get_multi_choices'
+    )
+
     readonly_fields = fields
+
     extra = 0
     can_delete = False
+    show_change_link = True
 
     def get_multi_choices(self, obj):
-        return ", ".join([c.choice for c in obj.multi_choice_answer.all()])
-    get_multi_choices.short_description = "Multi Choice Answers" # type: ignore
+        return ", ".join(
+            choice.choice
+            for choice in obj.multi_choice_answer.all()
+        )
+
+    get_multi_choices.short_description = "Multiple Choice Answers"
 
 
-# Proxy model for admin view
-class UserAnswer(User):
-    class Meta:
-        proxy = True
-        verbose_name = "User Answers"
-        verbose_name_plural = "Users Answers"
+# ==========================================
+# USER GOAL ADMIN
+# ==========================================
 
+@admin.register(UserGoal)
+class UserGoalAdmin(admin.ModelAdmin):
 
-@admin.register(UserAnswer)
-class UserAnswerAdmin(admin.ModelAdmin):
-    list_display = ('phone', 'full_name', 'all_answers')
+    list_display = (
+        'user',
+        'goal',
+        'status',
+        'fitness_level',
+        'created_at'
+    )
+
+    list_filter = ('status', 'goal', 'fitness_level')
+
+    search_fields = (
+        'user__phone',
+        'user__first_name',
+        'user__last_name'
+    )
+
+    readonly_fields = ('created_at', 'updated_at')
+
     inlines = [AnswerInline]
 
-    readonly_fields = ('phone', 'first_name', 'last_name')
-    fields = ('phone', 'first_name', 'last_name')
 
-    def full_name(self, obj):
-        return f"{obj.first_name} {obj.last_name}" or "No Name"
+# ==========================================
+# ANSWER ADMIN
+# ==========================================
 
-    def all_answers(self, obj):
-        answers = Answer.objects.filter(user=obj)
-        answer_list = []
-        for a in answers:
-            if a.text_answer:
-                ans = a.text_answer
-            elif a.numeric_answer is not None:
-                ans = str(a.numeric_answer)
-            elif a.choice_answer:
-                ans = a.choice_answer.choice
-            elif a.multi_choice_answer.exists():
-                ans = ", ".join([c.choice for c in a.multi_choice_answer.all()])
-            else:
-                ans = "No answer"
-            answer_list.append(f"{a.question.question}: {ans}")
-        return format_html("<br>".join(answer_list))
+@admin.register(Answer)
+class AnswerAdmin(admin.ModelAdmin):
+
+    list_display = (
+        'user_goal',
+        'question',
+        'created_at',
+        'updated_at'
+    )
+
+    list_filter = ('question__goal', 'question__question_type')
+
+    search_fields = (
+        'user_goal__user__phone',
+        'question__question'
+    )
+
+    readonly_fields = ('created_at', 'updated_at')
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related(
+            'multi_choice_answer'
+        )
