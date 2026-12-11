@@ -9,19 +9,29 @@ class UserManager(BaseUserManager):
     def create_user(self, phone, first_name='', last_name='', email='', password=None, **extra_fields):
         if not phone:
             raise ValueError("The phone number is required")
+        email = self.normalize_email(email)
         user = self.model(phone=phone, first_name=first_name, last_name=last_name, email=email, **extra_fields)
+        
         if password:
             user.set_password(password)
         else:
             user.set_unusable_password()
+        
         user.save(using=self._db)
         return user
 
     def create_superuser(self, phone, password=None, **extra_fields):
-        extra_fields.setdefault('is_staff', True)
-        extra_fields.setdefault('is_superuser', True)
         if password is None:
             raise ValueError("Superusers must have a password")
+        
+        extra_fields.setdefault('is_staff', True)
+        extra_fields.setdefault('is_superuser', True)
+        if extra_fields.get('is_staff') is not True:
+            raise ValueError("Superuser must have is_staff=True")
+
+        if extra_fields.get('is_superuser') is not True:
+            raise ValueError("Superuser must have is_superuser=True")
+
         return self.create_user(phone, password=password, **extra_fields)
 
 
@@ -69,7 +79,7 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     @property
     def is_phone_verified(self):
-        return self.phone_verified_at is not None
+        return self.phone_verified
     
     class Meta:
         ordering = ['first_name', 'last_name']
@@ -77,12 +87,23 @@ class User(AbstractBaseUser, PermissionsMixin):
         
 class PhoneOTP(models.Model):
     """Stores OTP codes for phone verification"""
-    phone = models.CharField(max_length=15)
-    code = models.CharField(max_length=6)
+    phone = models.CharField(max_length=15, db_index=True)
+    code = models.CharField(max_length=128)
     session_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
     is_used = models.BooleanField(default=False)  # Prevent OTP reuse
+    
+    #track incorrect verifications attempts
+    attempts = models.PositiveSmallIntegerField(default=0)
+    
+    #track successful verification
+    verified_at = models.DateTimeField(null=True, blank=True)
+    
+    #track completion of new-user registrationn
+    registration_copmleted = models.BooleanField(default=False)
+    
+    MAX_ATTEMPTS = 5
 
     def save(self, *args, **kwargs):
         if not self.expires_at:
@@ -93,7 +114,7 @@ class PhoneOTP(models.Model):
         return timezone.now() > self.expires_at
 
     def is_valid(self):
-        return not self.is_expired() and not self.is_used
+        return not self.is_expired() and not self.is_used and self.attempts < self.MAX_ATTEMPTS
 
     def __str__(self):
         return f"OTP for {self.phone}"
